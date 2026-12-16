@@ -1,1 +1,67 @@
+name: Build Aseprite Windows x64
 
+on:
+  workflow_dispatch:
+    inputs:
+      aseprite_ref:
+        description: 'Rama o versión de Aseprite'
+        required: true
+        default: 'main'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout Aseprite
+        uses: actions/checkout@v4
+        with:
+          repository: aseprite/aseprite
+          ref: ${{ inputs.aseprite_ref }}
+          submodules: recursive
+          path: aseprite
+
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Download Skia
+        shell: pwsh
+        run: |
+          Invoke-WebRequest `
+            -Uri "https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip" `
+            -OutFile "Skia.zip"
+          Expand-Archive -Path "Skia.zip" -DestinationPath "C:\deps\skia" -Force
+
+      - name: Build Aseprite
+        shell: pwsh
+        working-directory: aseprite
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLAF_BACKEND=skia `
+            -DSKIA_DIR=C:/deps/skia `
+            -DSKIA_LIBRARY_DIR=C:/deps/skia/out/Release-x64 `
+            -DSKIA_LIBRARY=C:/deps/skia/out/Release-x64/skia.lib `
+            -DSKIA_DIR=C:/deps/skia
+
+          cmake --build build --config Release --parallel 2
+
+      - name: Package Aseprite
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "package"
+          Copy-Item "aseprite/build/bin/*" "package/" -Recurse -Force
+          Compress-Archive -Path "package/*" -DestinationPath "Aseprite-Windows-x64.zip" -Force
+
+      - name: Upload compiled Aseprite
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aseprite-Windows-x64
+          path: Aseprite-Windows-x64.zip
+          retention-days: 7
