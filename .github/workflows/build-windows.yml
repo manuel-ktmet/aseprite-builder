@@ -1,19 +1,28 @@
+
 name: Build Aseprite Windows x64
 
 on:
   workflow_dispatch:
     inputs:
       aseprite_ref:
-        description: 'Rama o versión de Aseprite'
+        description: "Rama o version de Aseprite"
         required: true
-        default: 'main'
+        default: "main"
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    name: Compile Aseprite x64
     runs-on: windows-2022
     timeout-minutes: 120
 
     steps:
+
+      # ------------------------------------------------
+      # 1. Descargar codigo fuente
+      # ------------------------------------------------
       - name: Checkout Aseprite
         uses: actions/checkout@v4
         with:
@@ -22,44 +31,252 @@ jobs:
           submodules: recursive
           path: aseprite
 
+      # ------------------------------------------------
+      # 2. Configurar Visual Studio
+      # ------------------------------------------------
       - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Install Ninja
-        run: choco install ninja -y
+      # ------------------------------------------------
+      # 3. Comprobar herramientas
+      # ------------------------------------------------
+      - name: Check build tools
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+          cl
+          dumpbin /?
 
+      # ------------------------------------------------
+      # 4. Descargar e instalar Ninja si es necesario
+      # ------------------------------------------------
+      - name: Install Ninja if missing
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+          }
+
+          ninja --version
+
+      # ------------------------------------------------
+      # 5. Descargar Skia
+      # ------------------------------------------------
       - name: Download Skia
         shell: pwsh
         run: |
-          Invoke-WebRequest `
-            -Uri "https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip" `
-            -OutFile "Skia.zip"
-          Expand-Archive -Path "Skia.zip" -DestinationPath "C:\deps\skia" -Force
+          $ErrorActionPreference = "Stop"
 
-      - name: Build Aseprite
+          $skiaUrl = "https://github.com/aseprite/skia/releases/download/m124-08a5439a6b/Skia-Windows-Release-x64.zip"
+
+          New-Item -ItemType Directory -Force -Path "C:\deps\skia"
+
+          Invoke-WebRequest `
+            -Uri $skiaUrl `
+            -OutFile "C:\deps\Skia.zip"
+
+          Expand-Archive `
+            -Path "C:\deps\Skia.zip" `
+            -DestinationPath "C:\deps\skia" `
+            -Force
+
+          if (-not (Test-Path "C:\deps\skia\out\Release-x64\skia.lib")) {
+            throw "No se encuentra skia.lib. Comprueba la estructura del paquete Skia."
+          }
+
+          Write-Host "Skia instalado correctamente."
+
+      # ------------------------------------------------
+      # 6. Configurar CMake
+      # ------------------------------------------------
+      - name: Configure CMake
         shell: pwsh
-        working-directory: aseprite
         run: |
-          cmake -S . -B build -G Ninja `
+          $ErrorActionPreference = "Stop"
+
+          cmake -S aseprite -B aseprite/build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DOPENSSL_USE_STATIC_LIBS=TRUE `
             -DLAF_BACKEND=skia `
             -DSKIA_DIR=C:/deps/skia `
             -DSKIA_LIBRARY_DIR=C:/deps/skia/out/Release-x64 `
-            -DSKIA_LIBRARY=C:/deps/skia/out/Release-x64/skia.lib `
-            -DSKIA_DIR=C:/deps/skia
+            -DSKIA_LIBRARY=C:/deps/skia/out/Release-x64/skia.lib
 
-          cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) {
+            throw "Error configurando CMake."
+          }
 
-      - name: Package Aseprite
+      # ------------------------------------------------
+      # 7. Compilar Aseprite
+      # ------------------------------------------------
+      - name: Build Aseprite
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "package"
-          Copy-Item "aseprite/build/bin/*" "package/" -Recurse -Force
-          Compress-Archive -Path "package/*" -DestinationPath "Aseprite-Windows-x64.zip" -Force
+          $ErrorActionPreference = "Stop"
 
-      - name: Upload compiled Aseprite
+          cmake --build aseprite/build `
+            --target aseprite `
+            --config Release `
+            --parallel 2
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Error compilando Aseprite."
+          }
+
+          if (-not (Test-Path "aseprite/build/bin/aseprite.exe")) {
+            throw "No se ha generado aseprite.exe."
+          }
+
+      # ------------------------------------------------
+      # 8. Preparar paquete portable
+      # ------------------------------------------------
+      - name: Prepare portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = "aseprite/build/bin"
+          $dest = "package"
+
+          New-Item -ItemType Directory -Force -Path $dest
+
+          Copy-Item "$source/*" $dest -Recurse -Force
+
+          if (-not (Test-Path "$dest/aseprite.exe")) {
+            throw "Falta aseprite.exe."
+          }
+
+          if (-not (Test-Path "$dest/data")) {
+            throw "Falta la carpeta data."
+          }
+
+          # Archivo para activar el modo portable
+          Set-Content `
+            -Path "$dest/aseprite.ini" `
+            -Value "# Portable mode"
+
+      # ------------------------------------------------
+      # 9. Detectar dependencias DLL
+      # ------------------------------------------------
+      - name: Check DLL dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $queue.Enqueue((Resolve-Path "package/aseprite.exe").Path)
+
+          $processed = @{}
+          $copied = @{}
+
+          while ($queue.Count -gt 0) {
+
+            $file = $queue.Dequeue()
+
+            if ($processed.ContainsKey($file)) {
+              continue
+            }
+
+            $processed[$file] = $true
+
+            Write-Host "Analizando: $file"
+
+            $output = & dumpbin /nologo /DEPENDENTS "$file" 2>&1
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "No se pudieron analizar las dependencias: $file"
+            }
+
+            $dllNames = $output | ForEach-Object {
+              if ($_ -match '^\s+([A-Za-z0-9_.+-]+\.dll)\s*$') {
+                $Matches[1]
+              }
+            }
+
+            foreach ($dll in $dllNames) {
+
+              $key = $dll.ToLowerInvariant()
+
+              if ($copied.ContainsKey($key)) {
+                continue
+              }
+
+              if ($dll -match '^(api-ms-win-|ext-ms-win-)') {
+                continue
+              }
+
+              $systemDll = Join-Path "$env:WINDIR\System32" $dll
+
+              if (Test-Path $systemDll) {
+                Write-Host "Biblioteca del sistema: $dll"
+                $copied[$key] = $true
+                continue
+              }
+
+              $found = $null
+
+              foreach ($dir in ($env:PATH -split ';')) {
+                if (-not $dir) {
+                  continue
+                }
+
+                $candidate = Join-Path $dir $dll
+
+                if (Test-Path $candidate) {
+                  $found = $candidate
+                  break
+                }
+              }
+
+              if (-not $found) {
+                throw "DEPENDENCIA NO ENCONTRADA: $dll"
+              }
+
+              $destination = Join-Path "package" $dll
+
+              Write-Host "Incluyendo DLL: $dll"
+
+              Copy-Item $found $destination -Force
+
+              $copied[$key] = $true
+
+              $queue.Enqueue((Resolve-Path $destination).Path)
+            }
+          }
+
+          Write-Host "Comprobacion de dependencias completada."
+
+          Write-Host "DLL incluidas:"
+          Get-ChildItem package -Filter "*.dll" -Recurse |
+            Select-Object -ExpandProperty Name
+
+      # ------------------------------------------------
+      # 10. Crear ZIP
+      # ------------------------------------------------
+      - name: Create ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Compress-Archive `
+            -Path "package/*" `
+            -DestinationPath "Aseprite-Windows-x64.zip" `
+            -CompressionLevel Optimal `
+            -Force
+
+          Write-Host "Paquete generado:"
+          Get-Item "Aseprite-Windows-x64.zip" |
+            Select-Object Name, Length
+
+      # ------------------------------------------------
+      # 11. Subir resultado
+      # ------------------------------------------------
+      - name: Upload Aseprite
         uses: actions/upload-artifact@v4
         with:
           name: Aseprite-Windows-x64
